@@ -1,2 +1,2 @@
-GLUON_GIT_URL := https://github.com/freifunk-gluon/gluon.git
-GLUON_GIT_REF := v2026.1-rc1 # main
+GLUON_GIT_URL := https://github.com/ffac/gluon.git
+GLUON_GIT_REF := bfdcc69b84a261c206aabe0fad1e32f38fbf17ab # w1700k
