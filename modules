@@ -1,7 +1,7 @@
 GLUON_SITE_FEEDS="community ffac"
 
 PACKAGES_COMMUNITY_REPO=https://github.com/ffac/community-packages.git
-PACKAGES_COMMUNITY_COMMIT=7b7ce10b616c7aff4c7670c5378abf3bc5d1da56
+PACKAGES_COMMUNITY_COMMIT=0b0dd0f4ccba611ef1c33e3d2f566f579070fc96
 PACKAGES_COMMUNITY_BRANCH=parker-gluon-compat-clat
 
 PACKAGES_FFAC_REPO=https://github.com/ffac/gluon-packages.git
