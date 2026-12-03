@@ -1,2 +1,2 @@
 GLUON_GIT_URL := https://github.com/ffac/gluon.git
-GLUON_GIT_REF := bfdcc69b84a261c206aabe0fad1e32f38fbf17ab # w1700k
+GLUON_GIT_REF := 852aa00daa09c30fae4d8860a9b03698c1589844 # w1700k tip
