@@ -1,7 +1,7 @@
 GLUON_SITE_FEEDS="community ffac"
 
 PACKAGES_COMMUNITY_REPO=https://github.com/freifunk-gluon/community-packages
-PACKAGES_COMMUNITY_COMMIT=4a1ae81f03c4ff0da17fb174e97bc630541fad3c
+PACKAGES_COMMUNITY_COMMIT=6be3bc8d950736ddbcf825b19bbb1e92fb06ec5a
 PACKAGES_COMMUNITY_BRANCH=main
 
 PACKAGES_FFAC_REPO=https://github.com/ffac/gluon-packages.git

@@ -243,6 +243,14 @@ if target('bcm27xx') then
     packages(pkgs_hid)
 end
 
+if target('ipq806x', 'generic') then
+    packages {'ffac-ap325-no-reset-wipe'}
+end
+
+if target('mediatek', 'filogic') then
+    packages {'ffmuc-dlink-aquila-mac-fix'}
+end
+
 if device({
     'acer-vero-w6m',
 }) then
