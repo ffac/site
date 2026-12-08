@@ -12,6 +12,7 @@ features {
 
 packages {
     'iwinfo',
+    'gluon-mesh-wireless-sae',
     'ffbs-mesh-vpn-parker',
     'ffbs-wireguard-respondd',
     'ffmuc-ebpf-clat',
@@ -248,13 +249,4 @@ end
 
 if target('mediatek', 'filogic') then
     packages {'ffmuc-dlink-aquila-mac-fix'}
-end
-
-if device({
-    'acer-vero-w6m',
-}) then
-	-- add SAE support to w6m, as 6GHz requires the package
-	packages {
-        'gluon-mesh-wireless-sae',
-	}
 end
