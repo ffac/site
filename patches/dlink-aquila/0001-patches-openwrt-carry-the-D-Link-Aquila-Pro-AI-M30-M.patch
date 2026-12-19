@@ -1,0 +1,599 @@
+From 5281b929e5c12e0cbeb2287c06ebbcca7579531e Mon Sep 17 00:00:00 2001
+From: Florian Maurer <fmaurer@disroot.org>
+Date: Wed, 2 Dec 2026 23:07:04 +0000
+Subject: [PATCH] patches/openwrt: carry the D-Link Aquila Pro AI M30/M60 MAC
+ fix (PR 26830)
+
+Carries openwrt/openwrt#26830 for the openwrt-25.12 kernel (6.12): the
+retargeted pending and patches files, the NVMEM AMIT P-section layout, the
+M30/M60 device trees and the hotplug MAC fix. The four config hunks are
+regenerated against the 6.12 config files. Needed by the ffmuc-dlink-aquila-mac-fix
+package, which expects the fixed device tree.
+
+diff --git a/patches/openwrt/0020-mediatek-dlink-aquila-mac-fix-pr26830.patch b/patches/openwrt/0020-mediatek-dlink-aquila-mac-fix-pr26830.patch
+new file mode 100644
+index 00000000..c0294244
+--- /dev/null
++++ b/patches/openwrt/0020-mediatek-dlink-aquila-mac-fix-pr26830.patch
+@@ -0,0 +1,581 @@
++From 5bbc1bfd346022fa18a4e24eb778278ab4e64d76 Mon Sep 17 00:00:00 2001
++From: Grische <github@grische.xyz>
++Date: Thu, 19 Nov 2026 18:02:39 +0100
++Subject: [PATCH 1/5] kernel: nvmem: don't defer forever on a missing layout
++ cell
++
++A consumer of an NVMEM cell never probes if the layout of the NVMEM
++device is bound but did not add the cell. of_nvmem_cell_get() returns
++-EPROBE_DEFER for every cell that a layout lacks, also after the probe
++of the layout has finished.
++
++Add a pending patch that returns -ENOENT once the layout device is
++bound, so that the consumer can fall back, for example to a random MAC
++address. The AMIT P-section layout in the next commit relies on it.
++
++Signed-off-by: Grische <github@grische.xyz>
++---
++ ...fer-forever-on-a-missing-layout-cell.patch | 67 +++++++++++++++++++
++ 1 file changed, 67 insertions(+)
++ create mode 100644 target/linux/generic/pending-6.12/806-nvmem-core-don-t-defer-forever-on-a-missing-layout-cell.patch
++
++diff --git a/target/linux/generic/pending-6.12/806-nvmem-core-don-t-defer-forever-on-a-missing-layout-cell.patch b/target/linux/generic/pending-6.12/806-nvmem-core-don-t-defer-forever-on-a-missing-layout-cell.patch
++new file mode 100644
++index 00000000000000..190a1e5abd7a58
++--- /dev/null
+++++ b/target/linux/generic/pending-6.12/806-nvmem-core-don-t-defer-forever-on-a-missing-layout-cell.patch
++@@ -0,0 +1,66 @@
+++From e9d91a53b7185505971f27fc9d4a3e9c3945e81c Mon Sep 17 00:00:00 2001
+++From: Grische <github@grische.xyz>
+++Date: Thu, 19 Nov 2026 04:20:30 +0100
+++Subject: [PATCH] nvmem: core: don't defer forever on a cell that a bound layout lacks
+++
+++Commit fc29fd821d9a ("nvmem: core: Rework layouts to become regular
+++devices") made of_nvmem_cell_get() return -EPROBE_DEFER when the NVMEM
+++device has a layout and the cell is not found. This lets a consumer
+++wait for the layout driver, which adds the cells in its probe. Once
+++that probe has finished, a missing cell never appears, but
+++of_nvmem_cell_get() still returns -EPROBE_DEFER and the consumer never
+++probes.
+++
+++A layout that parses the contents of the device can lack a cell on
+++some units. The U-Boot environment layout, for example, adds a cell
+++only for a variable that is set. If the device tree describes the
+++"ethaddr" cell and the environment does not set ethaddr, an Ethernet
+++driver that takes its address from the cell never probes. After the
+++deferred probe timeout, the kernel logs "deferred probe pending" for
+++the Ethernet device.
+++
+++Return -EPROBE_DEFER only while the layout device is not bound, and
+++-ENOENT after that. The consumer can then fall back, for example to a
+++random MAC address.
+++
+++Read the bound state before the lookup, so that a cell that the layout
+++adds after a failed lookup leads to -EPROBE_DEFER and not to -ENOENT.
+++
+++Fixes: fc29fd821d9a ("nvmem: core: Rework layouts to become regular devices")
+++Signed-off-by: Grische <github@grische.xyz>
+++---
+++ drivers/nvmem/core.c | 12 +++++++++++-
+++ 1 file changed, 11 insertions(+), 1 deletion(-)
+++
+++--- a/drivers/nvmem/core.c
++++++ b/drivers/nvmem/core.c
+++@@ -1477,6 +1477,7 @@ struct nvmem_cell *of_nvmem_cell_get(str
+++ 	struct nvmem_cell_entry *cell_entry;
+++ 	struct nvmem_cell *cell;
+++ 	struct of_phandle_args cell_spec;
++++	bool layout_bound;
+++ 	int index = 0;
+++ 	int cell_index = 0;
+++ 	int ret;
+++@@ -1527,11 +1528,20 @@ struct nvmem_cell *of_nvmem_cell_get(str
+++ 		return ERR_PTR(ret);
+++ 	}
+++ 
++++	/*
++++	 * A layout adds all its cells in its probe, so a cell that is missing
++++	 * once the layout device is bound will never appear. Read the bound
++++	 * state first, as the probe may add the cell right after the lookup.
++++	 */
++++	layout_bound = nvmem->layout && device_is_bound(&nvmem->layout->dev);
+++ 	cell_entry = nvmem_find_cell_entry_by_node(nvmem, cell_np);
+++ 	of_node_put(cell_np);
+++ 	if (!cell_entry) {
+++ 		nvmem_layout_module_put(nvmem);
+++-		ret = nvmem->layout ? -EPROBE_DEFER : -ENOENT;
++++		if (nvmem->layout && !layout_bound)
++++			ret = -EPROBE_DEFER;
++++		else
++++			ret = -ENOENT;
+++ 		__nvmem_device_put(nvmem);
+++ 		return ERR_PTR(ret);
+++ 	}
++diff --git a/target/linux/mediatek/patches-6.12/451-nvmem-add-layout-for-AMIT-P-section.patch b/target/linux/mediatek/patches-6.12/451-nvmem-add-layout-for-AMIT-P-section.patch
++new file mode 100644
++index 00000000000000..c4f47ce70e05c4
++--- /dev/null
+++++ b/target/linux/mediatek/patches-6.12/451-nvmem-add-layout-for-AMIT-P-section.patch
++@@ -0,0 +1,289 @@
+++From 5da7d9139128dd63fa46cf67b552413e6042bf5b Mon Sep 17 00:00:00 2001
+++From: Grische <github@grische.xyz>
+++Date: Thu, 19 Nov 2026 00:29:23 +0100
+++Subject: [PATCH] nvmem: layouts: Add AMIT P-section layout driver
+++
+++AMIT builds devices for D-Link, for example the AQUILA PRO AI M30 and
+++M60. These devices keep their factory data in a flash partition named
+++Odm, which the OEM firmware calls the P-section. All fields are little
+++endian:
+++
+++  0x00  section tag, 16 bytes
+++          u8  cmark, u8 section_id, u16 magic (0x2b24),
+++          u32 time_stamp, u32 image_length,
+++          u16 image_checksum, u16 tag_checksum
+++  0x10  CSXF header, 16 bytes
+++          u16 magic (0x5343), u16 checksum, u32 body_length,
+++          u8  body_encoding (0 = plain), u8 reserved, u16 seed,
+++          u32 raw_length
+++  0x20  body: records, terminated by csid 0
+++          u32 csid, s16 size, u8 data[max(size, 0)]
+++
+++The records have different sizes, so the offset of a value depends on
+++all records before it. On the M60, the base MAC address is at offset
+++0x81 on some units and at offset 0x83 on others, because a record
+++before it holds a model name of a different length. The M30 is
+++affected in the same way. A fixed-layout cell cannot describe such a
+++value. The OEM firmware looks values up by their CSID.
+++
+++Add a layout driver that provides the base MAC address, the 6-byte
+++value of CSID 0x80004230 (CSID_S_SYS_INFO_BEID), as the cell
+++"base-mac-address". The cell takes an offset as its argument and adds
+++it to the address.
+++
+++The driver checks both magic numbers. It accepts only a plain body
+++that ends within the first 16 KiB, which is all the OEM firmware
+++reads. It does not verify the checksums, because the Linux reader of
+++the OEM firmware does not verify them either.
+++
+++If no address is found, register no cell. The layout still binds, so
+++a lookup of the cell fails with -ENOENT. The consumers of the cell then
+++fall back to another address, for example a random one.
+++
+++Signed-off-by: Grische <github@grische.xyz>
+++---
+++ drivers/nvmem/layouts/Kconfig         |   9 ++
+++ drivers/nvmem/layouts/Makefile        |   1 +
+++ drivers/nvmem/layouts/amit-psection.c | 211 ++++++++++++++++++++++++++
+++ 3 files changed, 221 insertions(+)
+++
+++--- a/drivers/nvmem/layouts/Kconfig
++++++ b/drivers/nvmem/layouts/Kconfig
+++@@ -17,6 +17,15 @@ config NVMEM_LAYOUT_ADTRAN
+++ 
+++ 	  If unsure, say N.
+++ 
++++config NVMEM_LAYOUT_AMIT_PSECTION
++++	tristate "AMIT P-section layout support"
++++	help
++++	  Say Y here if you want to support the factory data section
++++	  ("P-section") of devices built by AMIT, e.g. the D-Link AQUILA
++++	  PRO AI M60. The layout provides the base MAC address.
++++
++++	  If unsure, say N.
++++
+++ config NVMEM_LAYOUT_SL28_VPD
+++ 	tristate "Kontron sl28 VPD layout support"
+++ 	select CRC8
+++--- a/drivers/nvmem/layouts/Makefile
++++++ b/drivers/nvmem/layouts/Makefile
+++@@ -8,4 +8,5 @@ obj-$(CONFIG_NVMEM_LAYOUT_SL28_VPD) += s
+++ obj-$(CONFIG_NVMEM_LAYOUT_ONIE_TLV) += onie-tlv.o
+++ obj-$(CONFIG_NVMEM_LAYOUT_U_BOOT_ENV) += u-boot-env.o
+++ obj-$(CONFIG_NVMEM_LAYOUT_ADTRAN) += adtran.o
++++obj-$(CONFIG_NVMEM_LAYOUT_AMIT_PSECTION) += amit-psection.o
+++ obj-$(CONFIG_NVMEM_LAYOUT_ASCII_ENV) += ascii-env.o
+++--- /dev/null
++++++ b/drivers/nvmem/layouts/amit-psection.c
+++@@ -0,0 +1,211 @@
++++// SPDX-License-Identifier: GPL-2.0-only
++++/*
++++ * NVMEM layout for the AMIT P-section
++++ *
++++ * Devices built by AMIT, e.g. the D-Link AQUILA PRO AI M60, keep their
++++ * factory data in a "P-section". All fields are little endian:
++++ *
++++ *   0x00  section tag (16 bytes)
++++ *           u8  cmark          u8  section_id     u16 magic (0x2b24)
++++ *           u32 time_stamp     u32 image_length
++++ *           u16 image_checksum u16 tag_checksum
++++ *   0x10  CSXF header (16 bytes)
++++ *           u16 magic (0x5343) u16 checksum       u32 body_length
++++ *           u8  body_encoding  u8  reserved       u16 seed
++++ *           u32 raw_length
++++ *   0x20  body: records, terminated by csid 0
++++ *           u32 csid           s16 size           u8 data[max(size, 0)]
++++ *
++++ * The offset of a record depends on the sizes of all records before it,
++++ * so a value has to be looked up by its CSID.
++++ */
++++#include <linux/etherdevice.h>
++++#include <linux/module.h>
++++#include <linux/nvmem-consumer.h>
++++#include <linux/nvmem-provider.h>
++++#include <linux/of.h>
++++#include <linux/sizes.h>
++++#include <linux/slab.h>
++++
++++#define AMIT_PSEC_TAG_MAGIC	0x2b24
++++#define AMIT_PSEC_CSXF_MAGIC	0x5343
++++#define AMIT_PSEC_ENC_PLAIN	0
++++/* headers and body; the OEM firmware reads only the first 16 KiB */
++++#define AMIT_PSEC_MAX_SIZE	SZ_16K
++++#define AMIT_PSEC_CSID_BEID	0x80004230
++++
++++struct amit_psec_tag {
++++	u8 cmark;
++++	u8 section_id;
++++	__le16 magic;
++++	__le32 time_stamp;
++++	__le32 image_length;
++++	__le16 image_checksum;
++++	__le16 tag_checksum;
++++} __packed;
++++
++++struct amit_psec_csxf {
++++	__le16 magic;
++++	__le16 checksum;
++++	__le32 body_length;
++++	u8 body_encoding;
++++	u8 reserved;
++++	__le16 seed;
++++	__le32 raw_length;
++++} __packed;
++++
++++struct amit_psec_header {
++++	struct amit_psec_tag tag;
++++	struct amit_psec_csxf csxf;
++++} __packed;
++++
++++struct amit_psec_record {
++++	__le32 csid;
++++	__le16 size;
++++	u8 data[];
++++} __packed;
++++
++++static_assert(sizeof(struct amit_psec_tag) == 16);
++++static_assert(sizeof(struct amit_psec_csxf) == 16);
++++static_assert(sizeof(struct amit_psec_record) == 6);
++++
++++/*
++++ * Return the offset of the data of the first record with the given CSID,
++++ * or a negative error code. The record must hold len bytes of data.
++++ */
++++static int amit_psec_find(struct nvmem_device *nvmem, u32 csid, size_t len)
++++{
++++	const struct amit_psec_record *rec;
++++	struct amit_psec_header hdr;
++++	size_t body_len, pos, size;
++++	u8 *body;
++++	u32 id;
++++	int ret;
++++
++++	ret = nvmem_device_read(nvmem, 0, sizeof(hdr), &hdr);
++++	if (ret < 0)
++++		return ret;
++++	if (ret != sizeof(hdr))
++++		return -EIO;
++++
++++	/* Like the OEM firmware's Linux reader, ignore the checksums. */
++++	if (le16_to_cpu(hdr.tag.magic) != AMIT_PSEC_TAG_MAGIC ||
++++	    le16_to_cpu(hdr.csxf.magic) != AMIT_PSEC_CSXF_MAGIC ||
++++	    hdr.csxf.body_encoding != AMIT_PSEC_ENC_PLAIN)
++++		return -EINVAL;
++++
++++	body_len = le32_to_cpu(hdr.csxf.body_length);
++++	if (body_len > AMIT_PSEC_MAX_SIZE - sizeof(hdr) ||
++++	    sizeof(hdr) + body_len > nvmem_dev_size(nvmem))
++++		return -EINVAL;
++++	if (!body_len)
++++		return -ENOENT;
++++
++++	body = kmalloc(body_len, GFP_KERNEL);
++++	if (!body)
++++		return -ENOMEM;
++++
++++	ret = nvmem_device_read(nvmem, sizeof(hdr), body_len, body);
++++	if (ret < 0)
++++		goto out;
++++	if (ret != body_len) {
++++		ret = -EIO;
++++		goto out;
++++	}
++++
++++	ret = -ENOENT;
++++	pos = 0;
++++	while (body_len - pos >= sizeof(*rec)) {
++++		rec = (const struct amit_psec_record *)(body + pos);
++++		id = le32_to_cpu(rec->csid);
++++		if (!id)
++++			break;
++++
++++		size = max_t(int, (s16)le16_to_cpu(rec->size), 0);
++++		pos += sizeof(*rec);
++++		if (size > body_len - pos) {
++++			ret = -EINVAL;
++++			break;
++++		}
++++
++++		if (id == csid) {
++++			ret = size == len ? sizeof(hdr) + pos : -EINVAL;
++++			break;
++++		}
++++		pos += size;
++++	}
++++
++++out:
++++	kfree(body);
++++	return ret;
++++}
++++
++++static int amit_psec_mac_pp(void *priv, const char *id, int index,
++++			    unsigned int offset, void *buf, size_t bytes)
++++{
++++	if (bytes != ETH_ALEN || index < 0 || !is_valid_ether_addr(buf))
++++		return -EINVAL;
++++
++++	eth_addr_add(buf, index);
++++
++++	return 0;
++++}
++++
++++static int amit_psec_add_cells(struct nvmem_layout *layout)
++++{
++++	struct nvmem_cell_info info = {
++++		.name = "base-mac-address",
++++		.bytes = ETH_ALEN,
++++		.read_post_process = amit_psec_mac_pp,
++++	};
++++	int ret;
++++
++++	ret = amit_psec_find(layout->nvmem, AMIT_PSEC_CSID_BEID, ETH_ALEN);
++++	if (ret < 0) {
++++		dev_err(&layout->dev, "no base MAC address found: %d\n", ret);
++++		/*
++++		 * Bind without the cell. of_nvmem_cell_get() then returns
++++		 * -ENOENT, and the consumers fall back to another address.
++++		 */
++++		return 0;
++++	}
++++
++++	info.offset = ret;
++++	info.np = of_get_child_by_name(layout->dev.of_node, info.name);
++++	ret = nvmem_add_one_cell(layout->nvmem, &info);
++++	if (ret)
++++		of_node_put(info.np);
++++
++++	return ret;
++++}
++++
++++static int amit_psec_probe(struct nvmem_layout *layout)
++++{
++++	layout->add_cells = amit_psec_add_cells;
++++
++++	return nvmem_layout_register(layout);
++++}
++++
++++static void amit_psec_remove(struct nvmem_layout *layout)
++++{
++++	nvmem_layout_unregister(layout);
++++}
++++
++++static const struct of_device_id amit_psec_of_match_table[] = {
++++	{ .compatible = "amit,psection" },
++++	{},
++++};
++++MODULE_DEVICE_TABLE(of, amit_psec_of_match_table);
++++
++++static struct nvmem_layout_driver amit_psec_layout = {
++++	.driver = {
++++		.name = "amit-psection-layout",
++++		.of_match_table = amit_psec_of_match_table,
++++	},
++++	.probe = amit_psec_probe,
++++	.remove = amit_psec_remove,
++++};
++++module_nvmem_layout_driver(amit_psec_layout);
++++
++++MODULE_LICENSE("GPL");
++++MODULE_DESCRIPTION("NVMEM layout driver for the AMIT P-section");
++diff --git a/target/linux/mediatek/dts/mt7986a-dlink-aquila-pro-ai-m60-a1.dts b/target/linux/mediatek/dts/mt7986a-dlink-aquila-pro-ai-m60-a1.dts
++index c9edb2832d617f..31b169c2e01850 100644
++--- a/target/linux/mediatek/dts/mt7986a-dlink-aquila-pro-ai-m60-a1.dts
+++++ b/target/linux/mediatek/dts/mt7986a-dlink-aquila-pro-ai-m60-a1.dts
++@@ -275,17 +275,12 @@
++ 				read-only;
++ 
++ 				nvmem-layout {
++-					compatible = "fixed-layout";
++-					#address-cells = <1>;
++-					#size-cells = <1>;
+++					compatible = "amit,psection";
++ 
++-					macaddr_odm: macaddr@81 {
++-						compatible = "mac-base";
++-						reg = <0x81 0x6>;
+++					macaddr_odm: base-mac-address {
++ 						#nvmem-cell-cells = <1>;
++ 					};
++ 				};
++-
++ 			};
++ 
++ 			partition@69c0000 {
++
++From 9b6c0b3e7fa0335ea7d3ddc02f22d7812ddc2698 Mon Sep 17 00:00:00 2001
++From: Grische <github@grische.xyz>
++Date: Fri, 20 Nov 2026 23:30:29 +0100
++Subject: [PATCH 4/5] mediatek: filogic: set D-Link M30 5 GHz MAC address in
++ the device tree
++
++The wifi node of the D-Link AQUILA PRO AI M30 has one MAC address
++cell, so both bands get the 2.4 GHz address (base +2). The wifi
++hotplug script reads the base address from offset 0x81 of the Odm
++partition again and sets the 5 GHz address to base +3.
++
++Give each band its own address cell in the device tree and drop the
++hotplug script entry. The addresses stay the same. The next commit
++changes how the device tree finds the base address, and the hotplug
++script would keep reading the fixed offset.
++
++Signed-off-by: Grische <github@grische.xyz>
++---
++ .../mt7981b-dlink-aquila-pro-ai-m30-a1.dts    | 20 +++++++++++++++++--
++ .../etc/hotplug.d/ieee80211/11_fix_wifi_mac   |  4 ----
++ 2 files changed, 18 insertions(+), 6 deletions(-)
++
++diff --git a/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts b/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts
++index 43d7af70a52118..579034f3797521 100644
++--- a/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts
+++++ b/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts
++@@ -266,10 +266,26 @@
++ };
++ 
++ &wifi {
+++	#address-cells = <1>;
+++	#size-cells = <0>;
++ 	status = "okay";
++ 
++-	nvmem-cells = <&eeprom_factory_0>, <&macaddr_odm 2>;
++-	nvmem-cell-names = "eeprom", "mac-address";
+++	nvmem-cells = <&eeprom_factory_0>;
+++	nvmem-cell-names = "eeprom";
+++
+++	band@0 {
+++		/* 2.4 GHz */
+++		reg = <0>;
+++		nvmem-cells = <&macaddr_odm 2>;
+++		nvmem-cell-names = "mac-address";
+++	};
+++
+++	band@1 {
+++		/* 5 GHz */
+++		reg = <1>;
+++		nvmem-cells = <&macaddr_odm 3>;
+++		nvmem-cell-names = "mac-address";
+++	};
++ };
++ 
++ &i2c0 {
++diff --git a/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac b/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
++index a25bd1705e87cc..9ab4550d5b03b6 100644
++--- a/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+++++ b/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
++@@ -122,10 +122,6 @@ case "$board" in
++ 		[ "$PHYNBR" = "0" ] && echo "$addr" > /sys${DEVPATH}/macaddress
++ 		[ "$PHYNBR" = "1" ] && macaddr_setbit_la $(macaddr_add $addr 1) > /sys${DEVPATH}/macaddress
++ 		;;
++-	dlink,aquila-pro-ai-m30-a1)
++-		addr=$(mtd_get_mac_binary "Odm" 0x81)
++-		[ "$PHYNBR" = "1" ] && macaddr_add $addr 3 > /sys${DEVPATH}/macaddress
++-		;;
++ 	glinet,gl-mt6000|\
++ 	glinet,gl-x3000|\
++ 	glinet,gl-xe3000)
++
++From 9024bffbec60fdc6cfd118b4c79161b66510e415 Mon Sep 17 00:00:00 2001
++From: Grische <github@grische.xyz>
++Date: Fri, 20 Nov 2026 23:30:29 +0100
++Subject: [PATCH 5/5] mediatek: filogic: fix D-Link M30 MAC addresses on
++ multi-pack units
++
++D-Link AQUILA PRO AI M30 units sold in a multi-pack come up with the
++same MAC addresses, like the M60. The device tree reads the base
++address from offset 0x81 of the Odm partition. On a multi-pack unit
++the longer model name suffix moves the address to a later offset. On
++the "M30/CP" unit tested in PR #24967 it is at 0x87.
++
++Use the AMIT P-section layout, which finds the address by its CSID.
++Keep the offsets for WAN (+0), LAN and label (+1), 2.4 GHz (+2) and
++5 GHz (+3).
++
++Single-pack units keep their addresses. Multi-pack units get the
++address that is stored for them in Odm.
++
++Fixes: 29cca6cfee4b ("filogic: Add support for D-Link AQUILA PRO AI M30")
++Signed-off-by: Grische <github@grische.xyz>
++---
++ .../mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts  | 9 ++-------
++ 1 file changed, 2 insertions(+), 7 deletions(-)
++
++diff --git a/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts b/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts
++index 579034f3797521..914130cbd1ff7c 100644
++--- a/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts
+++++ b/target/linux/mediatek/dts/mt7981b-dlink-aquila-pro-ai-m30-a1.dts
++@@ -203,17 +203,12 @@
++ 				read-only;
++ 
++ 				nvmem-layout {
++-					compatible = "fixed-layout";
++-					#address-cells = <1>;
++-					#size-cells = <1>;
+++					compatible = "amit,psection";
++ 
++-					macaddr_odm: macaddr@81 {
++-						compatible = "mac-base";
++-						reg = <0x81 0x6>;
+++					macaddr_odm: base-mac-address {
++ 						#nvmem-cell-cells = <1>;
++ 					};
++ 				};
++-
++ 			};
++ 
++ 			partition@69c0000 {
++
++diff --git a/target/linux/mediatek/filogic/config-6.12 b/target/linux/mediatek/filogic/config-6.12
++--- a/target/linux/mediatek/filogic/config-6.12
+++++ b/target/linux/mediatek/filogic/config-6.12
++@@ -337,6 +337,7 @@ CONFIG_NVMEM_AN8855_EFUSE=y
++ CONFIG_NVMEM_BLOCK=y
++ CONFIG_NVMEM_LAYOUTS=y
++ CONFIG_NVMEM_LAYOUT_ADTRAN=y
+++CONFIG_NVMEM_LAYOUT_AMIT_PSECTION=y
++ CONFIG_NVMEM_LAYOUT_U_BOOT_ENV=y
++ CONFIG_NVMEM_MTK_EFUSE=y
++ CONFIG_NVMEM_SYSFS=y
++
++diff --git a/target/linux/mediatek/mt7622/config-6.12 b/target/linux/mediatek/mt7622/config-6.12
++--- a/target/linux/mediatek/mt7622/config-6.12
+++++ b/target/linux/mediatek/mt7622/config-6.12
++@@ -330,6 +330,7 @@ CONFIG_NVMEM=y
++ CONFIG_NVMEM_BLOCK=y
++ CONFIG_NVMEM_LAYOUTS=y
++ CONFIG_NVMEM_LAYOUT_ADTRAN=y
+++# CONFIG_NVMEM_LAYOUT_AMIT_PSECTION is not set
++ CONFIG_NVMEM_MTK_EFUSE=y
++ CONFIG_NVMEM_SYSFS=y
++ CONFIG_OF=y
++
++diff --git a/target/linux/mediatek/mt7623/config-6.12 b/target/linux/mediatek/mt7623/config-6.12
++--- a/target/linux/mediatek/mt7623/config-6.12
+++++ b/target/linux/mediatek/mt7623/config-6.12
++@@ -468,6 +468,7 @@ CONFIG_NR_CPUS=4
++ CONFIG_NVMEM=y
++ CONFIG_NVMEM_LAYOUTS=y
++ # CONFIG_NVMEM_LAYOUT_ADTRAN is not set
+++# CONFIG_NVMEM_LAYOUT_AMIT_PSECTION is not set
++ CONFIG_NVMEM_MTK_EFUSE=y
++ # CONFIG_NVMEM_SPMI_SDAM is not set
++ CONFIG_NVMEM_SYSFS=y
++
++diff --git a/target/linux/mediatek/mt7629/config-6.12 b/target/linux/mediatek/mt7629/config-6.12
++--- a/target/linux/mediatek/mt7629/config-6.12
+++++ b/target/linux/mediatek/mt7629/config-6.12
++@@ -247,6 +247,7 @@ CONFIG_NVMEM=y
++ CONFIG_NVMEM_LAYOUTS=y
++ CONFIG_NVMEM_LAYOUT_ASCII_ENV=y
++ # CONFIG_NVMEM_LAYOUT_ADTRAN is not set
+++# CONFIG_NVMEM_LAYOUT_AMIT_PSECTION is not set
++ # CONFIG_NVMEM_MTK_EFUSE is not set
++ CONFIG_NVMEM_SYSFS=y
++ CONFIG_OF=y

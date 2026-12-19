@@ -1,0 +1,657 @@
+From af267e60cbfcbef49e3e7c0611401e5fadc5f550 Mon Sep 17 00:00:00 2001
+From: Florian Maurer <fmaurer@disroot.org>
+Date: Fri, 13 Nov 2026 14:20:27 +0000
+Subject: [PATCH] patches: mt76: npu: survive rx slots dropped by the NPU
+
+With the offload to the Airoha NPU, the Gemtek W1700K fell off the mesh
+under rx load from a peer that sends A-MSDUs larger than one rx slot:
+it kept its peer links, but stopped sending broadcast frames, so its
+batman-adv neighbours dropped it until the next reboot.
+
+The NPU drops single slots of its rx ring under that load. Received
+frames are then assembled with wrong boundaries, and tx-free events are
+lost, which leaks tx tokens and the airtime accounted for the frames
+until the broadcast airtime limit of mac80211 is reached.
+
+Add three mt76 patches: delimit rx frames by the LAST bit, linearize
+multi-slot events before parsing them, and reclaim tx tokens whose
+tx-free event never arrived.
+
+diff --git a/patches/openwrt/0019-mt76-npu-survive-rx-slots-dropped-by-the-npu.patch b/patches/openwrt/0019-mt76-npu-survive-rx-slots-dropped-by-the-npu.patch
+new file mode 100644
+index 00000000..35c75572
+--- /dev/null
++++ b/patches/openwrt/0019-mt76-npu-survive-rx-slots-dropped-by-the-npu.patch
+@@ -0,0 +1,632 @@
++From: Florian Maurer <fmaurer@disroot.org>
++Date: Fri, 13 Nov 2026 14:30:00 +0000
++Subject: mt76: npu: survive rx slots dropped by the NPU
++
++When a mesh peer sends A-MSDUs larger than one rx slot at a high rate
++and the host is busy, the Airoha NPU drops single slots of its rx ring.
++On the Gemtek W1700K this has two effects:
++
++Frames arrive with the tail of one frame and the head of the next one
++missing. mt76 counts the slots of a frame by PKT_COUNT and then
++assembles the following frames one slot off.
++
++tx-free events share that ring and are lost as well. Their tx tokens
++and the airtime mac80211 accounted for the frames are never returned.
++Once the pending broadcast airtime reaches the AQL limit, the node
++stops sending group addressed frames: it keeps its mesh peer links,
++but batman-adv neighbours drop it and it stays off the mesh until it
++is rebooted.
++
++Delimit rx frames by the LAST bit and drop those whose slots do not add
++up or do not fit their buffers, linearize non-data frames before they
++are parsed, and complete tx frames whose token has been pending for
++more than 3 seconds, not counting the time their station spends in
++power save. The token id and the buffer of such a frame are kept for
++another 60 seconds, so that a tx-free event that was only late cannot
++complete a different frame.
++
++diff --git a/package/kernel/mt76/patches/104-wifi-mt76-npu-delimit-rx-frames-by-the-last-bit.patch b/package/kernel/mt76/patches/104-wifi-mt76-npu-delimit-rx-frames-by-the-last-bit.patch
++new file mode 100644
++index 0000000000000000000000000000000000000000..493aff2d67f7c9f0ff8f4560c79fd03a72a0091e
++--- /dev/null
+++++ b/package/kernel/mt76/patches/104-wifi-mt76-npu-delimit-rx-frames-by-the-last-bit.patch
++@@ -0,0 +1,217 @@
+++From: Florian Maurer <fmaurer@disroot.org>
+++Date: Fri, 13 Nov 2026 01:05:36 +0000
+++Subject: [PATCH] wifi: mt76: npu: delimit rx frames by the LAST bit
+++
+++mt76_npu_dequeue() takes the number of slots of a frame from PKT_COUNT
+++in the info word of its first slot. The NPU does not always deliver all
+++slots of a frame. With a peer that sends A-MSDUs larger than a slot and
+++a busy host CPU, single slots are missing from the ring: the last slot
+++of one frame, the first slot of the next one, or both. The descriptors
+++and buffers of the slots that do arrive are intact.
+++
+++PKT_COUNT of a first slot that arrives alone still says 2. The dequeue
+++then glues it to the first slot of the next frame, and from there on it
+++is one slot off: the second slot of a frame also carries PKT_COUNT 2,
+++so every following two-slot frame is cut in the middle until a
+++single-slot frame comes along. The tail of one frame and the head of
+++the next go up the stack as one frame. Those that look like a tx-free
+++event are parsed as one, with random content.
+++
+++Seen on an AN7581 + MT7996 (Gemtek W1700K) with an 802.11s peer that
+++sends two MSDUs per A-MSDU. In 120 s of TCP from that peer, the slots
+++of 216 of 519138 two-slot frames did not match the LAST bit while the
+++host CPU was kept busy, against 2 of 703704 with the host idle. One
+++truncated frame as recorded by a debug patch (ctrl and info of
+++consecutive slots):
+++
+++  LAST 0 LEN 2012 CUR_LEN 1792  PKT_COUNT 2 PKT_ID 1
+++  LAST 0 LEN 3068 CUR_LEN 1792  PKT_COUNT 2 PKT_ID 1
+++  LAST 1 LEN 3068 CUR_LEN 1276  PKT_COUNT 2 PKT_ID 2
+++
+++Use the ctrl word alone to find the end of a frame. It holds DONE,
+++LAST, the frame length and the slot length, and it is read once per
+++slot. A frame ends at the slot with LAST set. A slot that carries
+++another frame length, or that would make the frame longer than its
+++length, starts the next frame; what was collected so far is dropped.
+++A frame is also dropped if its slot lengths do not add up to the frame
+++length, if a slot is empty, or if a slot claims more data than its
+++buffer holds. Dropped slots are released without building an skb. A
+++failed skb allocation takes the same path, so the poll no longer stops
+++in front of a complete frame.
+++
+++This relies on the NPU making the ctrl word of a slot visible in one
+++piece. It does not catch every loss: if the last slot of one frame and
+++the first slot of the next one are both missing and the two frames
+++have the same length, the two remaining slots add up and are taken as
+++one frame. Nothing in the descriptors tells them apart, and counting
+++slots by PKT_COUNT accepts that case as well.
+++
+++Fixes: 7fb554b1b623 ("wifi: mt76: Introduce the NPU generic layer")
+++---
+++ npu.c | 111 ++++++++++++++++++++++++++++++++++++++++++----------------
+++ 1 file changed, 80 insertions(+), 31 deletions(-)
+++
+++diff --git a/npu.c b/npu.c
+++index 21d9db5a..6a81710b 100644
+++--- a/npu.c
++++++ b/npu.c
+++@@ -64,38 +64,69 @@ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+++ 	spin_unlock_bh(&q->lock);
+++ }
+++ 
++++/* More slots than the NPU uses for one frame */
++++#define MT76_NPU_RX_MAX_SLOTS	8
++++
+++ static struct sk_buff *mt76_npu_dequeue(struct mt76_dev *dev,
+++ 					struct mt76_queue *q,
+++-					u32 *info)
++++					u32 *info, bool *drop)
+++ {
+++ 	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
+++-	int i, nframes, index = q->tail;
++++	int i, nslots = 0, index = q->tail, total = 0, sum = 0;
++++	u16 len[MT76_NPU_RX_MAX_SLOTS];
++++	bool last = false, bad = false;
+++ 	struct sk_buff *skb = NULL;
+++ 
+++-	if (!q->queued ||
+++-	    !FIELD_GET(NPU_RX_DMA_DESC_DONE_MASK, desc[index].ctrl))
+++-		return NULL;
+++-
+++-	/* The slot count is only valid once the first slot is complete */
+++-	dma_rmb();
+++-	nframes = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK, desc[index].info);
+++-	nframes = max_t(int, nframes, 1);
+++-	if (nframes > q->queued)
+++-		return NULL;
++++	*drop = false;
++++
++++	/* A frame ends at the slot that has LAST set. DONE, LAST, the frame
++++	 * length and the slot length share the ctrl word, which is read
++++	 * once per slot. Only take the frame once all of its slots are
++++	 * complete.
++++	 *
++++	 * Every slot carries the length of its frame. A slot with another
++++	 * frame length, or one that would make the frame longer than that,
++++	 * belongs to the next frame: the NPU did not deliver the end of
++++	 * this one.
++++	 */
++++	while (!last && nslots < MT76_NPU_RX_MAX_SLOTS) {
++++		int cur, idx = (index + nslots) % q->ndesc;
++++		u32 ctrl;
+++ 
+++-	/* Only take the frame once all of its slots are complete */
+++-	for (i = 1; i < nframes; i++) {
+++-		int idx = (index + i) % q->ndesc;
++++		if (nslots >= q->queued)
++++			return NULL;
+++ 
+++-		if (!FIELD_GET(NPU_RX_DMA_DESC_DONE_MASK, desc[idx].ctrl))
++++		ctrl = READ_ONCE(desc[idx].ctrl);
++++		if (!FIELD_GET(NPU_RX_DMA_DESC_DONE_MASK, ctrl))
+++ 			return NULL;
++++
++++		cur = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK, ctrl);
++++		if (!nslots)
++++			total = FIELD_GET(NPU_RX_DMA_DESC_LEN_MASK, ctrl);
++++		else if (FIELD_GET(NPU_RX_DMA_DESC_LEN_MASK, ctrl) != total ||
++++			 sum + cur > total)
++++			break;
++++
++++		len[nslots++] = cur;
++++		sum += cur;
++++		last = FIELD_GET(NPU_RX_DMA_DESC_LAST_MASK, ctrl);
++++
++++		/* a slot cannot be empty or hold more than its buffer */
++++		if (!cur || cur > q->entry[idx].dma_len[0]) {
++++			bad = true;
++++			break;
++++		}
+++ 	}
+++ 	dma_rmb();
+++ 
+++-	for (i = 0; i < nframes; i++) {
++++	/* The slots do not add up to one frame. Drop them; the next frame
++++	 * starts at the next slot.
++++	 */
++++	if (bad || !last || sum != total)
++++		goto drop;
++++
++++	for (i = 0; i < nslots; i++) {
+++ 		struct mt76_queue_entry *e = &q->entry[index];
+++-		int len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK,
+++-				    desc[index].ctrl);
+++ 
+++ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+++ 					e->dma_len[0],
+++@@ -104,29 +135,41 @@ static struct sk_buff *mt76_npu_dequeue(struct mt76_dev *dev,
+++ 		if (!skb) {
+++ 			skb = napi_build_skb(e->buf, q->buf_size);
+++ 			if (!skb)
+++-				return NULL;
++++				goto drop;
+++ 
+++-			__skb_put(skb, len);
++++			__skb_put(skb, len[i]);
+++ 			skb_reset_mac_header(skb);
+++ 			skb_mark_for_recycle(skb);
+++ 		} else {
+++-			struct skb_shared_info *shinfo = skb_shinfo(skb);
+++ 			struct page *page = virt_to_head_page(e->buf);
+++-			int nr_frags = shinfo->nr_frags;
+++ 
+++-			if (nr_frags < ARRAY_SIZE(shinfo->frags))
+++-				skb_add_rx_frag(skb, nr_frags, page,
+++-						e->buf - page_address(page),
+++-						len, q->buf_size);
++++			skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags, page,
++++					e->buf - page_address(page), len[i],
++++					q->buf_size);
+++ 		}
+++ 
+++ 		*info = desc[index].info;
+++ 		index = (index + 1) % q->ndesc;
+++ 	}
+++ 	q->tail = index;
+++-	q->queued -= i;
++++	q->queued -= nslots;
+++ 
+++ 	return skb;
++++
++++drop:
++++	dev_dbg_ratelimited(dev->dev,
++++			    "npu rx queue %d: dropping %d slot(s), %d of %d bytes\n",
++++			    (int)(q - dev->q_rx), nslots, sum, total);
++++
++++	for (i = 0; i < nslots; i++) {
++++		mt76_put_page_pool_buf(q->entry[index].buf, false);
++++		index = (index + 1) % q->ndesc;
++++	}
++++	q->tail = index;
++++	q->queued -= nslots;
++++	*drop = true;
++++
++++	return NULL;
+++ }
+++ 
+++ void mt76_npu_check_ppe(struct mt76_dev *dev, struct sk_buff *skb,
+++@@ -173,10 +216,16 @@ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+++ 	while (done < budget) {
+++ 		struct sk_buff *skb;
+++ 		u32 info = 0;
++++		bool drop;
+++ 
+++-		skb = mt76_npu_dequeue(dev, &dev->q_rx[qid], &info);
+++-		if (!skb)
+++-			break;
++++		skb = mt76_npu_dequeue(dev, &dev->q_rx[qid], &info, &drop);
++++		if (!skb) {
++++			if (!drop)
++++				break;
++++
++++			done++;
++++			continue;
++++		}
+++ 
+++ 		dev->drv->rx_skb(dev, qid, skb, &info);
+++ 		mt76_rx_poll_complete(dev, qid, napi);
++diff --git a/package/kernel/mt76/patches/105-wifi-mt76-mt7996-linearize-multi-buffer-rx-events-before-parsing-them.patch b/package/kernel/mt76/patches/105-wifi-mt76-mt7996-linearize-multi-buffer-rx-events-before-parsing-them.patch
++new file mode 100644
++index 0000000000000000000000000000000000000000..fce050376072fcfd39f9bc2b1d0c1108b249231b
++--- /dev/null
+++++ b/package/kernel/mt76/patches/105-wifi-mt76-mt7996-linearize-multi-buffer-rx-events-before-parsing-them.patch
++@@ -0,0 +1,54 @@
+++From: Florian Maurer <fmaurer@disroot.org>
+++Date: Thu, 12 Nov 2026 22:35:50 +0000
+++Subject: [PATCH] wifi: mt76: mt7996: linearize multi-buffer rx events before
+++ parsing them
+++
+++mt7996_queue_rx_skb() hands skb->data and skb->len to the tx-free,
+++tx-status and firmware-monitor parsers and passes MCU events on to
+++code that does the same. A frame that spans more than one rx buffer
+++arrives as a non-linear skb: skb->len covers all buffers, skb->data
+++only the first one, so these parsers read past the end of the first
+++buffer.
+++
+++For a tx-free event that is more than an over-read. The words behind
+++the first buffer are decoded as msdu ids and their tokens are
+++released, whether or not the hardware is done with them.
+++
+++With the Airoha NPU, the tx-free events share an rx ring with the data
+++frames, and every frame larger than a slot has fragments. On a Gemtek
+++W1700K the tx-free parser ran past the first buffer twice in 120 s of
+++rx load. From the code, an event that spans two buffers of a regular
+++rx ring is read the same way.
+++
+++Linearize every frame that is not a data frame before it is parsed.
+++Data frames are left as they are.
+++
+++Fixes: 377aa17d2aed ("wifi: mt76: mt7996: Add NPU offload support to MT7996 driver")
+++---
+++ mt7996/mac.c | 13 +++++++++++++
+++ 1 file changed, 13 insertions(+)
+++
+++diff --git a/mt7996/mac.c b/mt7996/mac.c
+++index 36776a76..28c90273 100644
+++--- a/mt7996/mac.c
++++++ b/mt7996/mac.c
+++@@ -1706,6 +1706,19 @@ void mt7996_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
+++ 			type = PKT_TYPE_NORMAL;
+++ 	}
+++ 
++++	/* An event from the NPU can span several rx slots and then arrives
++++	 * as a non-linear skb. The event parsers read one flat buffer.
++++	 */
++++	if (type != PKT_TYPE_NORMAL && skb_is_nonlinear(skb)) {
++++		if (skb_linearize(skb)) {
++++			dev_kfree_skb(skb);
++++			return;
++++		}
++++
++++		rxd = (__le32 *)skb->data;
++++		end = (__le32 *)&skb->data[skb->len];
++++	}
++++
+++ 	switch (type) {
+++ 	case PKT_TYPE_TXRX_NOTIFY:
+++ 		if (mtk_wed_device_active(&dev->mt76.mmio.wed_hif2) &&
++diff --git a/package/kernel/mt76/patches/106-wifi-mt76-mt7996-reclaim-tx-tokens-whose-tx-free-event-got-lost.patch b/package/kernel/mt76/patches/106-wifi-mt76-mt7996-reclaim-tx-tokens-whose-tx-free-event-got-lost.patch
++new file mode 100644
++index 0000000000000000000000000000000000000000..b1833ba467391fdbed2bc22641cae997b3131ae8
++--- /dev/null
+++++ b/package/kernel/mt76/patches/106-wifi-mt76-mt7996-reclaim-tx-tokens-whose-tx-free-event-got-lost.patch
++@@ -0,0 +1,316 @@
+++From: Florian Maurer <fmaurer@disroot.org>
+++Date: Fri, 13 Nov 2026 12:49:36 +0000
+++Subject: [PATCH] wifi: mt76: mt7996: reclaim tx tokens whose tx-free event got
+++ lost
+++
+++With the Airoha NPU the tx-free events of the chip reach the host on
+++the same NPU rx ring as the rx frames that span more than one slot.
+++When a peer sends A-MSDUs larger than a slot at a high rate and the
+++host CPU is busy, the NPU drops single slots of that ring: rx frames
+++arrive with slots missing, and tx-free events disappear without a
+++trace.
+++
+++The frames reported by a lost event have been sent, but their tx
+++tokens are never released, and neither is the airtime mac80211 has
+++accounted for them. On a Gemtek W1700K, 48 minutes of TCP from a mesh
+++peer that aggregates two MSDUs per frame left 12772 of 16384 tokens in
+++use. The node fails long before the pool is empty: once the pending
+++airtime of group addressed frames reaches the AQL limit, mac80211
+++stops sending them for good. The node keeps its peer links and unicast
+++traffic, but its batman-adv neighbours drop it because no OGM is
+++transmitted any more. That happened 50 to 85 s into the traffic.
+++
+++The host cannot tell which frames a lost event covered, so go by time.
+++Record when a token is taken. From the mac work, when the NPU is
+++active, complete frames whose token has been pending for more than 3
+++seconds: that returns the non-AQL packet count and the airtime of the
+++frame. The hardware holds the frames of a station in power save until
+++it wakes up, so the time a station spends in power save is not
+++counted.
+++
+++A tx-free event can also just be late, for instance when it waits in
+++the rx ring while napi is delayed, and a frame can still be queued in
+++the hardware. So the token id and the buffer of a reclaimed frame are
+++kept for another 60 seconds. A tx-free event that arrives in that time
+++releases both; it cannot hit a frame that got the id in the meantime.
+++After that the id is free again. Frames with a tx status request are
+++the exception, they are handed to the tx status code as before.
+++
+++With 3 seconds, no tx-free event arrived for a reclaimed token in three
+++runs of about 5 minutes each (607, 19078 and 11873 tokens reclaimed).
+++With 1 second it happened for 86 of 4919. With the reclaim, the node
+++stayed on the mesh for 60 minutes of the traffic above; the pending
+++airtime of group addressed frames peaked at 50 ms in 4 of 3245
+++one-second samples.
+++
+++This works around the loss, it does not prevent it. It can go when the
+++NPU stops dropping tx-free events.
+++
+++Fixes: 7fb554b1b623 ("wifi: mt76: Introduce the NPU generic layer")
+++---
+++ mt76.h          |   5 ++
+++ mt7996/mac.c    | 169 +++++++++++++++++++++++++++++++++++++++++++++++-
+++ mt7996/mt7996.h |   5 ++
+++ tx.c            |   2 +
+++ 4 files changed, 180 insertions(+), 1 deletion(-)
+++
+++diff --git a/mt76.h b/mt76.h
+++index 63ba188d..9b4ecc77 100644
+++--- a/mt76.h
++++++ b/mt76.h
+++@@ -461,6 +461,11 @@ struct mt76_txwi_cache {
+++ 
+++ 	u8 qid;
+++ 	u8 phy_idx;
++++	/* completed by a tx token reclaim, only the token id is still held */
++++	bool stale;
++++
++++	/* when the token was taken, or when it was reclaimed if stale is set */
++++	unsigned long jiffies;
+++ };
+++ 
+++ struct mt76_rx_tid {
+++diff --git a/mt7996/mac.c b/mt7996/mac.c
+++index 28c90273..3c903049 100644
+++--- a/mt7996/mac.c
++++++ b/mt7996/mac.c
+++@@ -1310,6 +1310,18 @@ mt7996_txp_skb_unmap(struct mt76_dev *mdev, struct mt76_txwi_cache *t)
+++ 			 DMA_TO_DEVICE);
+++ }
+++ 
++++/* The wcid index of a frame is in the txp, or in the txd for frames
++++ * that are sent with a hardware txp.
++++ */
++++static u16
++++mt7996_txwi_wcid_idx(__le32 *txwi)
++++{
++++	if (le32_to_cpu(txwi[7]) & MT_TXD7_MAC_TXD)
++++		return le32_get_bits(txwi[1], MT_TXD1_WLAN_IDX);
++++
++++	return le32_get_bits(txwi[9], MT_TXD9_WLAN_IDX);
++++}
++++
+++ static void
+++ mt7996_txwi_free(struct mt7996_dev *dev, struct mt76_txwi_cache *t,
+++ 		 struct ieee80211_link_sta *link_sta,
+++@@ -1319,6 +1331,18 @@ mt7996_txwi_free(struct mt7996_dev *dev, struct mt76_txwi_cache *t,
+++ 	__le32 *txwi;
+++ 	u16 wcid_idx;
+++ 
++++	/* Completed by mt7996_tx_token_reclaim(). The buffer was kept in
++++	 * case the hardware still had the frame.
++++	 */
++++	if (t->stale) {
++++		t->stale = false;
++++		if (t->skb) {
++++			mt7996_txp_skb_unmap(mdev, t);
++++			dev_kfree_skb(t->skb);
++++		}
++++		goto out;
++++	}
++++
+++ 	mt7996_txp_skb_unmap(mdev, t);
+++ 	if (!t->skb)
+++ 		goto out;
+++@@ -1335,7 +1359,7 @@ mt7996_txwi_free(struct mt7996_dev *dev, struct mt76_txwi_cache *t,
+++ 					     t->skb);
+++ 		}
+++ 	} else {
+++-		wcid_idx = le32_get_bits(txwi[9], MT_TXD9_WLAN_IDX);
++++		wcid_idx = mt7996_txwi_wcid_idx(txwi);
+++ 	}
+++ 
+++ 	__mt76_tx_complete_skb(mdev, wcid_idx, t->skb, free_list);
+++@@ -2304,6 +2328,146 @@ void mt7996_tx_token_put(struct mt7996_dev *dev)
+++ 	}
+++ }
+++ 
++++/* The NPU can drop single slots of its rx rings, and tx-free events
++++ * share a ring with the data frames. The frames of a lost event have
++++ * left the hardware, but nothing returns their tokens and their
++++ * airtime. Complete what has been pending for longer than
++++ * MT7996_TOKEN_TIMEOUT.
++++ *
++++ * The token id and the buffer of such a frame are kept for another
++++ * MT7996_TOKEN_STALE_TIMEOUT: a tx-free event that was only late must
++++ * not hit a frame that got the same id in the meantime, and the
++++ * hardware must not be left with a frame whose buffer is gone.
++++ */
++++static void
++++mt7996_tx_token_reclaim(struct mt7996_dev *dev)
++++{
++++	struct sk_buff *skbs[MT7996_TOKEN_RECLAIM_BATCH];
++++	u16 wcid_idx[MT7996_TOKEN_RECLAIM_BATCH];
++++	bool held[MT7996_TOKEN_RECLAIM_BATCH];
++++	struct mt76_dev *mdev = &dev->mt76;
++++	struct mt76_txwi_cache *txwi, *tmp;
++++	unsigned long now = jiffies, delta;
++++	LIST_HEAD(expired);
++++	LIST_HEAD(free);
++++	int id, i, n = 0;
++++
++++	if (!mt76_npu_device_active(mdev))
++++		return;
++++
++++	/* every band runs the mac work, one pass per period is enough */
++++	if (dev->token_reclaim_time &&
++++	    time_before(now, dev->token_reclaim_time + HZ / 4))
++++		return;
++++
++++	delta = dev->token_reclaim_time ? now - dev->token_reclaim_time : 0;
++++	dev->token_reclaim_time = now ?: 1;
++++
++++	rcu_read_lock();
++++	spin_lock_bh(&mdev->token_lock);
++++	idr_for_each_entry(&mdev->token, txwi, id) {
++++		struct mt76_wcid *wcid;
++++		u16 idx;
++++
++++		if (txwi->stale) {
++++			if (time_is_after_jiffies(txwi->jiffies +
++++						  MT7996_TOKEN_STALE_TIMEOUT))
++++				continue;
++++
++++			idr_remove(&mdev->token, id);
++++			mdev->token_count--;
++++			txwi->stale = false;
++++			list_add_tail(&txwi->list, &expired);
++++			continue;
++++		}
++++
++++		/* The hardware holds frames for a station in power save
++++		 * until it wakes up. Do not count the time it is asleep.
++++		 */
++++		idx = mt7996_txwi_wcid_idx((__le32 *)mt76_get_txwi_ptr(mdev,
++++								       txwi));
++++		wcid = mt76_wcid_ptr(dev, idx);
++++		if (wcid && test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++++			txwi->jiffies += delta;
++++			if (time_after(txwi->jiffies, now))
++++				txwi->jiffies = now;
++++			continue;
++++		}
++++
++++		if (n == MT7996_TOKEN_RECLAIM_BATCH ||
++++		    time_is_after_jiffies(txwi->jiffies + MT7996_TOKEN_TIMEOUT))
++++			continue;
++++
++++		if (txwi->qid == MT_TXQ_PSD) {
++++			struct mt76_phy *mphy;
++++
++++			mphy = mt76_dev_phy(mdev, txwi->phy_idx);
++++			if (atomic_dec_and_test(&mphy->mgmt_tx_pending))
++++				wake_up(&mdev->tx_wait);
++++			txwi->qid = MT_TXQ_BE;
++++		}
++++
++++		/* A frame with a tx status request is freed through the
++++		 * status list. Any other frame is kept, with a reference of
++++		 * its own for the completion below.
++++		 */
++++		held[n] = txwi->skb &&
++++			  mt76_tx_skb_cb(txwi->skb)->pktid < MT_PACKET_ID_FIRST;
++++		skbs[n] = txwi->skb;
++++		wcid_idx[n] = idx;
++++		if (held[n]) {
++++			skb_get(txwi->skb);
++++		} else {
++++			mt7996_txp_skb_unmap(mdev, txwi);
++++			txwi->skb = NULL;
++++		}
++++		n++;
++++
++++		txwi->stale = true;
++++		txwi->jiffies = now;
++++	}
++++	if (!list_empty(&expired) &&
++++	    mdev->token_count < mdev->token_size - MT76_TOKEN_FREE_THR)
++++		__mt76_set_tx_blocked(mdev, false);
++++	spin_unlock_bh(&mdev->token_lock);
++++
++++	local_bh_disable();
++++	list_for_each_entry_safe(txwi, tmp, &expired, list) {
++++		list_del_init(&txwi->list);
++++		if (txwi->skb) {
++++			mt7996_txp_skb_unmap(mdev, txwi);
++++			dev_kfree_skb(txwi->skb);
++++			txwi->skb = NULL;
++++		}
++++		mt76_put_txwi(mdev, txwi);
++++	}
++++
++++	for (i = 0; i < n; i++) {
++++		if (!skbs[i])
++++			continue;
++++
++++		__mt76_tx_complete_skb(mdev, wcid_idx[i], skbs[i],
++++				       held[i] ? &free : NULL);
++++	}
++++	local_bh_enable();
++++	rcu_read_unlock();
++++
++++	/* Drop the references taken above, the token keeps the frame. Its
++++	 * socket must not wait for it any longer.
++++	 */
++++	while (!list_empty(&free)) {
++++		struct sk_buff *skb;
++++
++++		skb = list_first_entry(&free, struct sk_buff, list);
++++		skb_list_del_init(skb);
++++		skb_orphan(skb);
++++		dev_kfree_skb(skb);
++++	}
++++
++++	if (n)
++++		mt76_worker_schedule(&mdev->tx_worker);
++++}
++++
+++ static int
+++ mt7996_mac_restart(struct mt7996_dev *dev)
+++ {
+++@@ -3023,6 +3187,9 @@ void mt7996_mac_work(struct work_struct *work)
+++ 
+++ 	mutex_unlock(&mphy->dev->mutex);
+++ 
++++	if (!mphy->mac_work_count)
++++		mt7996_tx_token_reclaim(phy->dev);
++++
+++ 	mt76_beacon_mon_check(mphy);
+++ 	mt76_tx_status_check(mphy->dev, false);
+++ 
+++diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+++index 69dff43c..0b342f1f 100644
+++--- a/mt7996/mt7996.h
++++++ b/mt7996/mt7996.h
+++@@ -20,6 +20,9 @@
+++ 					 mt7996_max_interface_num(dev))
+++ 
+++ #define MT7996_WATCHDOG_TIME		(HZ / 10)
++++#define MT7996_TOKEN_TIMEOUT		(3 * HZ)
++++#define MT7996_TOKEN_STALE_TIMEOUT	(60 * HZ)
++++#define MT7996_TOKEN_RECLAIM_BATCH	64
+++ #define MT7996_RESET_TIMEOUT		(30 * HZ)
+++ 
+++ #define MT7996_TX_RING_SIZE		2048
+++@@ -564,6 +567,8 @@ struct mt7996_dev {
+++ 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
+++ 
+++ 	bool ibf;
++++	unsigned long token_reclaim_time;
++++
+++ 	u8 fw_debug_wm;
+++ 	u8 fw_debug_wa;
+++ 	u8 fw_debug_bin;
+++diff --git a/tx.c b/tx.c
+++index dc6a65d3..6b3a3490 100644
+++--- a/tx.c
++++++ b/tx.c
+++@@ -960,6 +960,8 @@ int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi)
+++ 			  GFP_ATOMIC);
+++ 	if (token >= dev->token_start) {
+++ 		dev->token_count++;
++++		(*ptxwi)->jiffies = jiffies;
++++		(*ptxwi)->stale = false;
+++ 
+++ 		if ((*ptxwi)->qid == MT_TXQ_PSD) {
+++ 			struct mt76_phy *mphy = mt76_dev_phy(dev, (*ptxwi)->phy_idx);
